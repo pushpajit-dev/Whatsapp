@@ -1,0 +1,30 @@
+{
+  "name": "whatsapp",
+  "main": "worker.mjs",
+  "compatibility_date": "2025-06-01",
+  "workers_dev": true,
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "TRIALS",
+        "class_name": "Trials"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "Trials"
+      ]
+    }
+  ],
+  "vars": {
+    "PROJECT": "whatsapp-e81a4",
+    "SECONDS": "300",
+    "CLOUD_NAME": "dprx5f4mw",
+    "MEDIA_PRESET": "ml_default",
+    "DOC_PRESET": "ml_default"
+  },
+  "preview_urls": false
+}
