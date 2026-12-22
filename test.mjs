@@ -39,3 +39,42 @@ for(const path of ["/","/health","/invite/moss_test","/call.js","/call.html","/.
 }
 console.log("Route checks passed");
 assert.equal(signed.overwrite,"false");
+const phone="+16505550123",sid="VE"+"3".repeat(32),service="VA"+"2".repeat(32);
+async function request(data,session="",route="/phone"){
+ const req=new Request("https://example.org"+route,{method:"POST",body:JSON.stringify(data),headers:session?{authorization:"Bearer "+session}:{}});
+ return worker.fetch(req,env);
+}
+const run=async data=>(await request({phone,...data})).json();
+assert.match((await run({action:"start"})).error,/setup/);
+Object.assign(env,{TWILIO_ACCOUNT_SID:"AC"+"1".repeat(32),TWILIO_AUTH_TOKEN:"test-only",TWILIO_VERIFY_SERVICE_SID:service,TWILIO_TEST_NUMBERS:phone,SMS_APP_HASH:"123456789ab"});
+let sends=0;
+global.fetch=async(url,opt)=>{
+ const p=new URLSearchParams(opt.body);
+ assert.ok(url.startsWith("https://verify.twilio.com/v2/Services/"+service+"/"));
+ if(url.endsWith("/Verifications")){
+  assert.equal(p.get("To"),phone);assert.equal(p.get("AppHash"),"123456789ab");sends++;
+  return Response.json({sid,status:"pending"});
+ }
+ assert.equal(p.get("VerificationSid"),sid);
+ return Response.json({to:phone,sid,service_sid:service,status:p.get("Code")==="506184"?"approved":"pending"});
+};
+assert.ok((await run({phone:"+16505550124",action:"start"})).error);
+const {challenge}=await run({action:"start"});assert.equal(challenge.length,64);
+assert.ok((await run({action:"start"})).error);assert.equal(sends,1);
+const check={action:"check",challenge,code:"506184"};
+assert.ok((await run({...check,challenge:"b".repeat(64)})).error);
+assert.ok((await run({...check,code:"000000"})).error);
+const {session}=await run(check);assert.match(session,/^m1_/);
+assert.ok((await run(check)).error);
+const info=token=>request({action:"info"},token,"/api");
+assert.equal((await (await info(session)).json()).remaining,300);
+assert.equal((await info("m1_"+"a".repeat(64))).status,401);
+assert.ok(!JSON.stringify([...m]).includes(phone));
+assert.ok(!JSON.stringify([...m]).includes(session));
+env.TWILIO_TEST_NUMBERS="+16505550124";assert.equal((await info(session)).status,401);
+env.TWILIO_TEST_NUMBERS=phone;
+await run({action:"logout",session});assert.equal((await info(session)).status,401);
+t+=61;
+const second=await run({action:"start"});const another=await run({...check,challenge:second.challenge});
+t+=31*86400;assert.equal((await info(another.session)).status,401);
+console.log("Twilio mock, resend, approval, replay rejection, session expiry, removal and logout passed");

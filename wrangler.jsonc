@@ -22,6 +22,7 @@
   "vars": {
     "PROJECT": "whatsapp-e81a4",
     "SECONDS": "300",
+    "SMS_APP_HASH": "c75zdThGuj6",
     "CLOUD_NAME": "dprx5f4mw",
     "MEDIA_PRESET": "ml_default",
     "DOC_PRESET": "ml_default"

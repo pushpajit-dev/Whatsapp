@@ -1,6 +1,79 @@
 const reply=(x,status=200)=>Response.json(x,{status,headers:{"cache-control":"no-store"}});
 const now=()=>Math.floor(Date.now()/1000);
 const hex=buf=>Array.from(new Uint8Array(buf),x=>x.toString(16).padStart(2,"0")).join("");
+// Restricted developer pilot. No phone numbers, codes or tokens in logs.
+const randomKey=()=>crypto.randomUUID().replaceAll("-","")+crypto.randomUUID().replaceAll("-","");
+const digest=async s=>hex(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(s)));
+function allowed(e){
+ const a=(e.TWILIO_TEST_NUMBERS||"").split(",").map(s=>s.trim());
+ return a.length<=5&&a.every(s=>/^\+[1-9]\d{7,14}$/.test(s))?a:[];
+}
+function configured(e){
+ return /^AC[0-9a-f]{32}$/i.test(e.TWILIO_ACCOUNT_SID)&&/^VA[0-9a-f]{32}$/i.test(e.TWILIO_VERIFY_SERVICE_SID)
+  &&!!e.TWILIO_AUTH_TOKEN&&allowed(e).length>0;
+}
+async function twilio(e,route,data){
+ const r=await fetch("https://verify.twilio.com/v2/Services/"+e.TWILIO_VERIFY_SERVICE_SID+"/"+route,{
+  method:"POST",redirect:"error",signal:AbortSignal.timeout(14500),
+  headers:{Authorization:"Basic "+btoa(e.TWILIO_ACCOUNT_SID+":"+e.TWILIO_AUTH_TOKEN),"Content-Type":"application/x-www-form-urlencoded"},
+  body:new URLSearchParams(data).toString()
+ });
+ if(!r.ok)return null;
+ return r.json();
+}
+async function phoneApi(db,e,b){
+ const fail=error=>reply({error});
+ if(!configured(e))return fail("Phone sign-in needs Twilio setup. Use email or offline mode.");
+ const {phone,action,challenge,code}=b;
+ if(action==="logout"){
+  if(/^m1_[a-f0-9]{64}$/.test(b.session)){
+   const k="s:"+await digest(b.session);await db.delete(k);
+  }
+  return reply({ok:true});
+ }
+ if(typeof phone!=="string"||!allowed(e).includes(phone))return fail("Use an approved trial number. Check your country code.");
+ const key="phone:"+await digest(phone);
+ if(action==="start"){
+  const ch=randomKey(),proof=await digest(ch);
+  const reserved=await db.transaction(async tx=>{
+   const t=now(),old=await tx.get(key)||{},cap=await tx.get("phone:global")||{};
+   const sends=(old.sends||[]).filter(x=>x>t-86400),all=(cap.sends||[]).filter(x=>x>t-86400);
+   if(old.busy>t||old.lock>t||sends.some(x=>x>t-60)||sends.length>=5||all.length>=10)return false;
+   await tx.put(key,{...old,uid:old.uid||"tel_"+randomKey(),sends:[...sends,t],busy:t+20});
+   await tx.put("phone:global",{sends:[...all,t]});return true;
+  });
+  if(!reserved)return fail("Wait at least 60 seconds. Trial limits are 5 requests per number and 10 total in 24 hours.");
+  const params={To:phone,Channel:"sms"};
+  if(/^[a-zA-Z0-9+/]{11}$/.test(e.SMS_APP_HASH||""))params.AppHash=e.SMS_APP_HASH;
+  const r=await twilio(e,"Verifications",params);
+  if(!r||r.status!=="pending"||!/^VE[a-f0-9]{32}$/i.test(r.sid))return fail("SMS unavailable. Check Twilio trial recipients, region and service settings.");
+  const state=await db.get(key);
+  await db.put(key,{...state,busy:0,proof,sid:r.sid,until:now()+600,attempts:0});
+  return reply({challenge:ch});
+ }
+ if(action!=="check"||typeof challenge!=="string"||!(/^[a-f0-9]{64}$/.test(challenge))||typeof code!=="string"||!/^\d{4,10}$/.test(code))return fail("Check the code and try again.");
+ const proof=await digest(challenge);
+ const state=await db.transaction(async tx=>{
+  const s=await tx.get(key);
+  if(!s||s.proof!==proof||s.until<=now()||s.attempts>=5||s.busy>now())return null;
+  s.busy=now()+20;s.attempts++;if(s.attempts>=5)s.lock=now()+600;
+  await tx.put(key,s);return s;
+ });
+ if(!state)return fail("Code expired, busy or locked. Request another after the cooldown.");
+ const r=await twilio(e,"VerificationCheck",{VerificationSid:state.sid,Code:code});
+ const approved=r?.status==="approved"&&r.sid===state.sid&&r.to===phone&&r.service_sid===e.TWILIO_VERIFY_SERVICE_SID;
+ const session="m1_"+randomKey(),sessionKey="s:"+await digest(session),expires=now()+30*86400;
+ const ok=await db.transaction(async tx=>{
+  const s=await tx.get(key);
+  if(!s||s.proof!==proof||s.until<=now())return false;
+  if(!approved){await tx.put(key,{...s,busy:0});return false;}
+  if(s.sessionKey)await tx.delete(s.sessionKey);
+  await tx.put(sessionKey,{uid:s.uid,expires,key});
+  await tx.put(key,{uid:s.uid,sends:s.sends,sessionKey});return true;
+ });
+ return ok?reply({session,expires}):fail("Incorrect or expired code. Check your latest SMS.");
+}
+
 async function identify(req,env){
  const jwt=(req.headers.get("authorization")||"").match(/^Bearer ([\w.-]{50,6000})$/)?.[1];
  if(!jwt)return;
@@ -21,18 +94,20 @@ function page(text,type="text/html"){return new Response(text,{headers:{"Content
 export default {async fetch(req,env){
  const path=new URL(req.url).pathname;
  if(req.method==="GET"){
-  if(path==="/health"||path==="/")return reply({service:"moss",version:"1.3",auth:!!env.FIREBASE_API_KEY,calls:!!env.DAILY_API_KEY,uploads:!!cloud(env)});
+  if(path==="/health"||path==="/")return reply({service:"moss",version:"1.5",phone:configured(env),auth:!!env.FIREBASE_API_KEY,calls:!!env.DAILY_API_KEY,uploads:!!cloud(env)});
   if(path==="/.well-known/assetlinks.json")return page("[{\"relation\":[\"delegate_permission/common.handle_all_urls\"],\"target\":{\"namespace\":\"android_app\",\"package_name\":\"com.noishixzen.whatsapp\",\"sha256_cert_fingerprints\":[\"45:1D:6D:F4:17:F2:63:35:71:BD:D7:7B:4A:59:5B:74:39:69:45:A3:AE:FE:CA:41:20:49:B9:83:30:4A:46:51\"]}}]\n","application/json");
   if(/^\/invite\/[A-Za-z0-9_]{3,32}$/.test(path))return page("<!doctype html><html lang=en><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>Moss invite</title>\n<style>body{background:#0b1013;color:white;font:18px system-ui;margin:22vh auto;text-align:center;max-width:360px}a{color:#0b1013;background:#21c36a;padding:15px 36px;border-radius:40px;text-decoration:none}p{color:#acbaba;margin-bottom:40px}</style>\n<h1>Moss</h1><p id=\"info\">Install Moss to use a profile invitation.</p><a hidden id=\"link\">Open Moss</a>\n<script>const n=location.pathname.split(\"/\")[2];if(n&&/^[a-zA-Z0-9_]{3,32}$/.test(n)){document.querySelector(\"#info\").textContent=\"Add @\"+n+\" as an unverified local contact.\";const a=document.querySelector(\"a\");a.href=\"intent://invite/\"+n+\"#Intent;scheme=mosschat;package=com.noishixzen.whatsapp;end\";a.hidden=false;}</script></html>\n");
   if(path==="/call.html")return page("<!DOCTYPE html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Moss call</title>\n<style>body{background:#0c1319;color:white;font:16px system-ui;text-align:center;margin:0}#call{position:fixed;inset:44px 0 0}header{line-height:44px}button{background:#21c36a;border:0;border-radius:25px;padding:7px 18px;margin-left:14px}</style>\n<header>Moss  \u00b7  <span id=\"timer\">Connecting\u2026</span><button id=\"end\">Leave</button></header><div id=\"call\"></div>\n<script src=\"https://unpkg.com/@daily-co/daily-js@0.96.0/dist/daily.js\"></script><script src=\"/call.js\"></script></html>\n");
   if(path==="/call.js")return page("const params=new URLSearchParams(location.hash.slice(1));\nhistory.replaceState(null,\"\",location.pathname);\nconst url=params.get(\"url\"),token=params.get(\"token\"),until=Number(params.get(\"end\"))*1000;\nconst el=id=>document.getElementById(id);\nlet frame,interval;\nfunction closeCall(msg){clearInterval(interval);el(\"timer\").textContent=msg;el(\"end\").hidden=true;const f=frame;frame=null;f?.destroy();}\nfunction tick(){const n=Math.ceil((until-Date.now())/1000);\n if(n<=0){closeCall(\"Trial ended\");return;}\n el(\"timer\").textContent=Math.floor(n/60)+\":\"+String(n%60).padStart(2,\"0\")+\" left\";\n}\nasync function start(){\n if(!/^https:\\/\\/[a-zA-Z0-9-]+\\.daily\\.co\\/[a-zA-Z0-9_-]+$/.test(url)||!token||!(until>Date.now()))throw Error();\n frame=window.DailyIframe.createFrame(el(\"call\"),{showLeaveButton:true,iframeStyle:{width:\"100%\",height:\"100%\",border:\"0\"}});\n frame.on(\"left-meeting\",()=>closeCall(\"Return to Moss\")).on(\"error\",()=>closeCall(\"Rejoin from Moss\"));\n el(\"end\").onclick=()=>closeCall(\"Return to Moss\");interval=setInterval(tick,500);tick();\n await frame.join({url,token});\n}\nstart().catch(()=>closeCall(\"Rejoin from Moss\"));\n","application/javascript");
  }
- if(path!=="/api")return reply({error:"Unknown route"},404);
- if(!env.FIREBASE_API_KEY)return reply({error:"Configure authentication"},503);
+ if(path!=="/api"&&path!=="/phone")return reply({error:"Unknown route"},404);
+ if(path==="/api"&&!env.FIREBASE_API_KEY)return reply({error:"Configure authentication"},503);
 
  if(req.method!=="POST"||Number(req.headers.get("content-length")||0)>2048)return reply({error:"Invalid request"},400);
  try{
-  const uid=await identify(req,env);if(!uid)return reply({error:"Verify your email and sign in again."},401);
+  const phoneRoute=path==="/phone";
+  const session=(req.headers.get("authorization")||"").match(/^Bearer (m1_[a-f0-9]{64})$/)?.[1];
+  const uid=phoneRoute||session?null:await identify(req,env);if(!phoneRoute&&!session&&!uid)return reply({error:"Verify your email and sign in again."},401);
   if(!req.body)return reply({error:"Missing body"},400);
   const bytes=new Uint8Array(2048);let n=0;
   for await(const chunk of req.body){
@@ -40,7 +115,7 @@ export default {async fetch(req,env){
    bytes.set(chunk,n);n+=chunk.length;
   }
   const body=JSON.parse(new TextDecoder().decode(bytes.subarray(0,n)));
-  return env.TRIALS.get(env.TRIALS.idFromName("moss-v1")).fetch("https://internal/",{method:"POST",body:JSON.stringify({uid,body})});
+  return env.TRIALS.get(env.TRIALS.idFromName("moss-v1")).fetch("https://internal/",{method:"POST",body:JSON.stringify({uid,body,phoneRoute,session})});
  }catch{return reply({error:"Check Worker configuration."},503);}
 }};
 async function daily(env,path,properties){
@@ -50,7 +125,19 @@ async function daily(env,path,properties){
 export class Trials{
  constructor(ctx,env){this.db=ctx.storage;this.env=env;}
  async fetch(req){
- const {uid,body:{action,code,video,group}}=await req.json(),db=this.db,env=this.env;
+ const packet=await req.json(),db=this.db,env=this.env;
+ let {uid,body,session,phoneRoute}=packet;
+ if(!body||typeof body!=="object")return reply({error:"Invalid request"},400);
+ if(phoneRoute){
+  try{return await phoneApi(db,env,body);}catch{return reply({error:"Verification unavailable. Try again later."});}
+ }
+ if(session){
+  const s=await db.get("s:"+await digest(session));
+  if(!s||s.expires<=now()||!configured(env)||!(await Promise.all(allowed(env).map(async n=>"phone:"+await digest(n)))).includes(s.key))return reply({error:"Sign in again."},401);
+  uid=s.uid;
+ }
+ if(!uid)return reply({error:"Sign in again."},401);
+ const {action,code,video,group}=body;
  const ttl=Number(env.SECONDS);if(!Number.isInteger(ttl)||ttl<10||ttl>3600)return reply({error:"Check trial duration."});
  const account="u:"+uid,unavailable=x=>x&&(x.used||x.until>now());
  if(action==="sign"){
