@@ -39,6 +39,7 @@ for(const path of ["/","/health","/invite/moss_test","/call.js","/call.html","/.
 }
 console.log("Route checks passed");
 assert.equal(signed.overwrite,"false");
+const dailyMock=global.fetch;
 const phone="+16505550123",sid="VE"+"3".repeat(32),service="VA"+"2".repeat(32);
 async function request(data,session="",route="/phone"){
  const req=new Request("https://example.org"+route,{method:"POST",body:JSON.stringify(data),headers:session?{authorization:"Bearer "+session}:{}});
@@ -78,3 +79,29 @@ t+=61;
 const second=await run({action:"start"});const another=await run({...check,challenge:second.challenge});
 t+=31*86400;assert.equal((await info(another.session)).status,401);
 console.log("Twilio mock, resend, approval, replay rejection, session expiry, removal and logout passed");
+global.fetch=dailyMock;
+async function direct(uid,action,options={}){
+ return (await obj.fetch(new Request("https://internal/",{method:"POST",body:JSON.stringify({uid,body:{action,...options}})}))).json();
+}
+const a=await direct("a","address"),b=await direct("b","address");
+assert.equal(a.address,(await direct("a","address")).address);
+assert.notEqual(a.address,b.address);
+assert.ok((await direct("a","create",{target:a.address})).error);
+const dial=()=>direct("a","create",{target:b.address,video:true});
+let ring=await dial();
+assert.equal((await direct("b","inbox")).from,a.address);
+assert.equal((await direct("b","inbox")).video,true);
+assert.ok((await direct("c","join",ring)).error);
+assert.ok((await direct("c","dismiss",ring)).error);
+await direct("b","dismiss",ring);
+assert.equal((await direct("a","status",ring)).state,"declined");
+assert.deepEqual(await direct("b","inbox"),{});
+assert.equal((await direct("a","info")).remaining,300);
+assert.ok((await dial()).error);t+=16;
+ring=await dial();await direct("a","dismiss",ring);
+assert.ok((await direct("b","join",ring)).error);
+t+=16;ring=await dial();t+=46;assert.deepEqual(await direct("b","inbox"),{});
+ring=await dial();assert.equal((await direct("b","join",ring)).state,"active");
+assert.equal((await direct("a","status",ring)).video,true);
+assert.ok((await direct("a","dismiss",ring)).error);
+console.log("Restricted recipient, ringing, cancellation, expiry, decline and answer checks passed");

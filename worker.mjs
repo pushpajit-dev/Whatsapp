@@ -94,7 +94,7 @@ function page(text,type="text/html"){return new Response(text,{headers:{"Content
 export default {async fetch(req,env){
  const path=new URL(req.url).pathname;
  if(req.method==="GET"){
-  if(path==="/health"||path==="/")return reply({service:"moss",version:"1.5",phone:configured(env),auth:!!env.FIREBASE_API_KEY,calls:!!env.DAILY_API_KEY,uploads:!!cloud(env)});
+  if(path==="/health"||path==="/")return reply({service:"moss",version:"1.6",phone:configured(env),auth:!!env.FIREBASE_API_KEY,calls:!!env.DAILY_API_KEY,uploads:!!cloud(env)});
   if(path==="/.well-known/assetlinks.json")return page("[{\"relation\":[\"delegate_permission/common.handle_all_urls\"],\"target\":{\"namespace\":\"android_app\",\"package_name\":\"com.noishixzen.whatsapp\",\"sha256_cert_fingerprints\":[\"45:1D:6D:F4:17:F2:63:35:71:BD:D7:7B:4A:59:5B:74:39:69:45:A3:AE:FE:CA:41:20:49:B9:83:30:4A:46:51\"]}}]\n","application/json");
   if(/^\/invite\/[A-Za-z0-9_]{3,32}$/.test(path))return page("<!doctype html><html lang=en><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>Moss invite</title>\n<style>body{background:#0b1013;color:white;font:18px system-ui;margin:22vh auto;text-align:center;max-width:360px}a{color:#0b1013;background:#21c36a;padding:15px 36px;border-radius:40px;text-decoration:none}p{color:#acbaba;margin-bottom:40px}</style>\n<h1>Moss</h1><p id=\"info\">Install Moss to use a profile invitation.</p><a hidden id=\"link\">Open Moss</a>\n<script>const n=location.pathname.split(\"/\")[2];if(n&&/^[a-zA-Z0-9_]{3,32}$/.test(n)){document.querySelector(\"#info\").textContent=\"Add @\"+n+\" as an unverified local contact.\";const a=document.querySelector(\"a\");a.href=\"intent://invite/\"+n+\"#Intent;scheme=mosschat;package=com.noishixzen.whatsapp;end\";a.hidden=false;}</script></html>\n");
   if(path==="/call.html")return page("<!DOCTYPE html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Moss call</title>\n<style>body{background:#0c1319;color:white;font:16px system-ui;text-align:center;margin:0}#call{position:fixed;inset:44px 0 0}header{line-height:44px}button{background:#21c36a;border:0;border-radius:25px;padding:7px 18px;margin-left:14px}</style>\n<header>Moss  \u00b7  <span id=\"timer\">Connecting\u2026</span><button id=\"end\">Leave</button></header><div id=\"call\"></div>\n<script src=\"https://unpkg.com/@daily-co/daily-js@0.96.0/dist/daily.js\"></script><script src=\"/call.js\"></script></html>\n");
@@ -152,6 +152,30 @@ export class Trials{
   return reply({timestamp,public_id,overwrite:"false",signature,api_key:credentials.key,cloud:env.CLOUD_NAME,upload_preset:preset});
  }
  if(!env.DAILY_API_KEY)return reply({error:"Daily API key missing in Cloudflare."});
+ // The address is a random account handle. No phone or email directory.
+ const handle="handle:"+uid;
+ if(action==="address")return reply(await db.transaction(async tx=>{
+  let id=await tx.get(handle);
+  if(!id){id=crypto.randomUUID().replaceAll("-","");await tx.put(handle,id);await tx.put("dest:"+id,uid);}
+  return {address:id};
+ }));
+ if(action==="inbox"){
+  const pending=await db.get("in:"+uid);if(!pending)return reply({});
+  const r=await db.get("r:"+pending);
+  if(!r||r.target!==uid||r.state!=="waiting"||r.until<=now())return reply({});
+  return reply({code:pending,from:r.from,video:r.video,remaining:r.until-now()});
+ }
+ if(action==="dismiss"&&typeof code==="string"&&/^[a-f0-9]{24}$/.test(code)){
+  return reply(await db.transaction(async tx=>{
+   const k="r:"+code,r=await tx.get(k);
+   if(!r||r.state!=="waiting"||![r.owner,r.target].includes(uid))return {error:"Call unavailable."};
+   const caller="u:"+r.owner;
+   if((await tx.get(caller))?.room===code)await tx.delete(caller);
+   if(r.target&&(await tx.get("in:"+r.target))===code)await tx.delete("in:"+r.target);
+   await tx.put(k,{...r,state:uid===r.owner?"cancelled":"declined"});
+   return {ok:true};
+  }));
+ }
  if(action==="info"){
   const a=await db.get(account);return reply({remaining:a?.used?Math.max(0,a.until-now()):ttl,code:a?.until>now()?a.room:""});
  }
@@ -159,8 +183,18 @@ export class Trials{
   const id=crypto.randomUUID().replaceAll("-","").slice(0,24);
   return reply(await db.transaction(async tx=>{
    if(unavailable(await tx.get(account)))return {error:"Active or used trial. Tap refresh."};
-   const until=now()+180;
-   await tx.put(account,{room:id,until});await tx.put("r:"+id,{owner:uid,until,state:"waiting",video:video===true});
+   let target=null,from=null;
+   if(body.target!==undefined){
+    if(typeof body.target!=="string"||!/^[a-f0-9]{32}$/.test(body.target))return {error:"Check the call ID."};
+    from=await tx.get(handle);target=await tx.get("dest:"+body.target);
+    if(!from||!target||target===uid||unavailable(await tx.get("u:"+target)))return {error:"Contact unavailable."};
+    const prior=await tx.get("in:"+target),last=prior&&await tx.get("r:"+prior);
+    if(last?.state==="waiting"&&last.until>now())return {error:"Contact busy."};
+    if((await tx.get("ring:"+uid)||0)>now())return {error:"Wait before calling again."};
+    await tx.put("ring:"+uid,now()+15);await tx.put("in:"+target,id);
+   }
+   const until=now()+(target?45:180);
+   await tx.put(account,{room:id,until});await tx.put("r:"+id,{owner:uid,until,state:"waiting",video:video===true,target,from});
    return {code:id,state:"waiting"};
   }));
  }
@@ -168,7 +202,7 @@ export class Trials{
  const key="r:"+code;
  if(action==="join"){
   const i=await db.transaction(async tx=>{
-   const x=await tx.get(key);if(!x||x.owner===uid||x.until<=now()||x.state!=="waiting"||unavailable(await tx.get(account)))return null;
+   const x=await tx.get(key);if(!x||(x.target&&x.target!==uid)||x.owner===uid||x.until<=now()||x.state!=="waiting"||unavailable(await tx.get(account)))return null;
    const a=await tx.get("u:"+x.owner);if(a?.room!==code||a.used)return null;
    const pending={room:code,until:now()+45};
    await tx.put(account,pending);await tx.put("u:"+x.owner,pending);await tx.put(key,{...x,guest:uid,state:"starting",until:pending.until});return x;
@@ -187,10 +221,11 @@ export class Trials{
   }
  }
  const r=await db.get(key);if(!r||![r.owner,r.guest].includes(uid)||r.until<=now())return reply({error:"Call unavailable."});
+ if(r.state==="declined"||r.state==="cancelled")return reply({state:r.state,code});
  if(r.state!=="active")return reply({code,state:"waiting"});
  try{
   const t=await daily(env,"meeting-tokens",{room_name:r.name,exp:r.until,eject_at_token_exp:true,is_owner:false,user_name:uid===r.owner?"Caller":"Guest",start_video_off:!r.video,enable_prejoin_ui:false});
-  return reply({state:"active",code,end:r.until,url:r.url,token:t.token});
+  return reply({state:"active",video:r.video,code,end:r.until,url:r.url,token:t.token});
  }catch{return reply({error:"Failed to join. Refresh and retry."});}
  }
 }
